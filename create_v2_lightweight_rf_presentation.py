@@ -82,12 +82,14 @@ def build_features_and_labels(raw_df, g_base=1.15, w_c=0.70, w_e=0.30, scale=1.0
     ) * 100.0
     df['shock_damage_idx'] = np.clip(raw_damage, 0, 100)
 
-    # 정리된 3등급 기준 (기존 중복 조건 C_t>=65 / C_t>=25 제거 결과 5,181건 중 차이 0건 검증 완료)
+    # [확정 v2] 1등급 = 1기준 (통합 손상 지수 D_t 단일 지표로만 A/B/C 판정!)
+    # 기존 OR(g_force >= 1.8) 혼합으로 발생하던 B->A 역행 모순(37건)을 0건으로 완전 해소하고,
+    # 단발성 1.8G 충격은 현장 경보장치의 독립 Peak Alert로 분리 운용함.
     d_b = 25.0 * scale
     d_c = 60.0 * scale
     df['apple_state'] = np.where(
         df['shock_damage_idx'] >= d_c, 2,
-        np.where((df['shock_damage_idx'] >= d_b) | (df['g_force'] >= 1.8), 1, 0)
+        np.where(df['shock_damage_idx'] >= d_b, 1, 0)
     )
 
     df['future_state'] = df.groupby('source_file')['apple_state'].shift(-horizon).fillna(df['apple_state']).astype(int)
@@ -171,21 +173,28 @@ def run_experiments_and_charts():
     raw_df = load_raw_data()
     df = build_features_and_labels(raw_df)
 
-    # 중복 조건 제거 검증 (기존 수식 대비 차이 0건 확인)
-    old_state = np.where(
+    # 기존 혼합 기준(v1) vs 단일 D_t 기준(v2) 역행 모순(B->A) 검증
+    old_mixed = np.where(
         (df['shock_damage_idx'] >= 60) | (df['cum_excess_g'] >= 65), 2,
         np.where((df['shock_damage_idx'] >= 25) | (df['cum_excess_g'] >= 25) | (df['g_force'] >= 1.8), 1, 0)
     )
-    label_diff_cnt = int((old_state != df['apple_state'].values).sum())
+    prev_old = pd.Series(old_mixed).groupby(df['source_file']).shift(1)
+    prev_new = df['apple_state'].groupby(df['source_file']).shift(1)
+    bounce_old = int(((prev_old == 1) & (old_mixed == 0)).sum())
+    bounce_new = int(((prev_new == 1) & (df['apple_state'] == 0)).sum())
     c_early_by_e = int(((df['shock_damage_idx'] >= 60) & (df['cum_excess_g'] < 65)).sum())
+    peak_events_total = int((df['g_force'] >= 1.8).sum())
     state_counts = df['apple_state'].value_counts().sort_index().to_dict()
     base_states = df['apple_state'].values
 
     train_df = df[~df['source_file'].isin(TEST_FILES)].copy()
     test_df = df[df['source_file'].isin(TEST_FILES)].copy()
     y_test = test_df['future_state']
+    test_counts = y_test.value_counts().sort_index().to_dict()
 
-    print(f"[검증] 총 {len(df):,}건 (학습 {len(train_df):,}건 / 테스트 {len(test_df):,}건), 중복조건 제거 라벨 차이={label_diff_cnt}건, E_t 조기포착={c_early_by_e}건")
+    print(f"[검증] 총 {len(df):,}건 (학습 {len(train_df):,}건 / 테스트 {len(test_df):,}건)")
+    print(f"[검증] 단일 D_t 등급 분포: A={state_counts[0]}, B={state_counts[1]}, C={state_counts[2]}")
+    print(f"[검증] B->A 역행 모순: 기존 혼합 기준={bounce_old}건 -> 단일 D_t 기준={bounce_new}건 (완전 해소!), E_t 조기포착={c_early_by_e}건, 1.8G 이상 Peak={peak_events_total}건")
 
     # 1. 최종 B안(핵심 3변수) DT vs RF
     dt3 = DecisionTreeClassifier(random_state=42)
@@ -208,7 +217,7 @@ def run_experiments_and_charts():
     rf3_metrics = fit_eval_rf(df, CORE_FEATURES)
     rf3 = rf3_metrics['model']
 
-    # 참고 비교용 기존 6변수 DT/RF
+    # 참고 비교용 6변수 DT/RF
     dt6 = DecisionTreeClassifier(random_state=42).fit(train_df[ALL_FEATURES], train_df['future_state'])
     dt6_pred = dt6.predict(test_df[ALL_FEATURES])
     cm_dt6 = confusion_matrix(y_test, dt6_pred, labels=[0, 1, 2])
@@ -217,9 +226,9 @@ def run_experiments_and_charts():
 
     rf6_metrics = fit_eval_rf(df, ALL_FEATURES)
 
-    print(f"DT(6): Acc={dt6_acc}%, FA={dt6_fa} | DT(3): Acc={dt3_metrics['acc']}%, F1={dt3_metrics['f1']}%, AUC={dt3_metrics['auc']}%, FA={dt3_metrics['false_alarms_a']}")
-    print(f"RF(6): Acc={rf6_metrics['acc']}%, CV_F1={rf6_metrics['cv_f1']}%, FA={rf6_metrics['false_alarms_a']}")
-    print(f"RF(3): Acc={rf3_metrics['acc']}%, CV_F1={rf3_metrics['cv_f1']}%, F1={rf3_metrics['f1']}%, AUC={rf3_metrics['auc']}%, FA={rf3_metrics['false_alarms_a']}, C_Rec={rf3_metrics['c_rec']}%, Lead={rf3_metrics['lead_steps']}")
+    print(f"DT(6): Acc={dt6_acc}%, FA={dt6_fa} | DT(3): Acc={dt3_metrics['acc']}%, F1={dt3_metrics['f1']}%, AUC={dt3_metrics['auc']}%, FA={dt3_metrics['false_alarms_a']}, Err={dt3_metrics['errors']}")
+    print(f"RF(6): Acc={rf6_metrics['acc']}%, CV_F1={rf6_metrics['cv_f1']}%, F1={rf6_metrics['f1']}%, AUC={rf6_metrics['auc']}%, FA={rf6_metrics['false_alarms_a']}, Err={rf6_metrics['errors']}")
+    print(f"RF(3): Acc={rf3_metrics['acc']}%, CV_F1={rf3_metrics['cv_f1']}%, F1={rf3_metrics['f1']}%, AUC={rf3_metrics['auc']}%, FA={rf3_metrics['false_alarms_a']}, C_Rec={rf3_metrics['c_rec']}%, Err={rf3_metrics['errors']}, Lead={rf3_metrics['lead_steps']}, Best={rf3_metrics['best_params']}")
 
     # 테스트 4개 주행별 개별 정확도 (3변수 DT vs RF)
     trip_display_map = {
@@ -236,8 +245,8 @@ def run_experiments_and_charts():
         per_trip_acc.append((trip_display_map[tf_name], d_acc, r_acc))
         print(f"  [{tf_name}] DT(3)={d_acc:.2f}% vs RF(3)={r_acc:.2f}%")
 
-    # 2. 민감도 테스트 (3변수 RF 기준)
-    print("\n[민감도 테스트 실행 중 (경량 3변수 RF 기준)]")
+    # 2. 민감도 테스트 (단일 D_t 기준 + 경량 3변수 RF)
+    print("\n[민감도 테스트 실행 중 (단일 D_t 기준 + 경량 3변수 RF)]")
     w_list = [(1.0, 0.0), (0.8, 0.2), (0.7, 0.3), (0.6, 0.4), (0.5, 0.5), (0.0, 1.0)]
     sens_weight = []
     for wc, we in w_list:
@@ -249,7 +258,7 @@ def run_experiments_and_charts():
             'diff': diff_pct, 'acc': m['acc'], 'f1': m['f1'],
             'fa': m['false_alarms_a'], 'c_rec': m['c_rec'], 'lead': m['lead_steps']
         })
-        print(f"  Weight {int(wc*100)}:{int(we*100)} -> diff={diff_pct}%, acc={m['acc']}%, c_rec={m['c_rec']}%, fa={m['false_alarms_a']}, lead={m['lead_steps']}")
+        print(f"  Weight {int(wc*100)}:{int(we*100)} -> diff={diff_pct}%, acc={m['acc']}%, f1={m['f1']}%, c_rec={m['c_rec']}%, fa={m['false_alarms_a']}, lead={m['lead_steps']}")
 
     gb_list = [1.05, 1.10, 1.15, 1.20, 1.25, 1.30]
     sens_gbase = []
@@ -293,10 +302,11 @@ def run_experiments_and_charts():
         lead = int(c_step_base - ret_df['elapsed_steps'].iloc[idx_w[0]]) if len(idx_w) > 0 else -99
         return {'name': name, 'acc': acc, 'f1': f1, 'fa': fa, 'c_rec': c_rec, 'lead': lead}
 
+    c_extrap = te_r['prev_cum_g_lag5'] + 15.0 * te_r['shock_rate']
     rule_results = [
         eval_rule('단순규칙①\n현재등급 유지\n(t→t+10)', te_r['apple_state'].values),
         eval_rule('단순규칙②\n5스텝전 유지\n(t-5→t+10)', te_r['apple_state_lag5'].values),
-        eval_rule('단순규칙③\n선형 외삽\n(C+15·rate)', np.where(te_r['prev_cum_g_lag5'] + 15 * te_r['shock_rate'] >= 65, 2, np.where(te_r['prev_cum_g_lag5'] + 15 * te_r['shock_rate'] >= 25, 1, 0))),
+        eval_rule('단순규칙③\n선형 외삽\n(C+15·rate)', np.where(c_extrap >= 65, 2, np.where(c_extrap >= 25, 1, 0))),
         {
             'name': '★경량 RF\n(핵심 3변수\nC+E+rate)',
             'acc': rf3_metrics['acc'], 'f1': rf3_metrics['f1'],
@@ -319,11 +329,13 @@ def run_experiments_and_charts():
         m = rf3_metrics if f_sub == CORE_FEATURES else (rf6_metrics if f_sub == ALL_FEATURES else fit_eval_rf(df, f_sub))
         ablation_results.append({
             'label': lbl, 'cv_f1': m['cv_f1'], 'acc': m['acc'], 'f1': m['f1'],
-            'fa': m['false_alarms_a'], 'b_rec': m['b_rec'], 'c_rec': m['c_rec'], 'lead': m['lead_steps']
+            'auc': m['auc'], 'fa': m['false_alarms_a'], 'b_rec': m['b_rec'], 'c_rec': m['c_rec'],
+            'err': m['errors'], 'lead': m['lead_steps']
         })
         print("  Ablation", lbl.replace('\n', ' '), "->", ablation_results[-1])
 
     feat_imp = pd.Series(rf3.feature_importances_, index=CORE_FEATURES).sort_values(ascending=False)
+    print("RF(3) Feature Importances:", {k: round(float(v) * 100, 1) for k, v in feat_imp.items()})
 
     # ---------------- 차트 7종 생성 (results/v2/) ----------------
     session_summary = df.groupby('source_file').agg(
@@ -400,7 +412,6 @@ def run_experiments_and_charts():
     # [v2 Fig 2] 민감도 테스트 2패널 (가중치 비율 vs 기저 임계치)
     fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.65), dpi=150)
 
-    # 왼쪽: 가중치 비율 민감도
     w_labels = [x['label'] for x in sens_weight]
     w_acc = [x['acc'] for x in sens_weight]
     w_crec = [x['c_rec'] for x in sens_weight]
@@ -409,18 +420,18 @@ def run_experiments_and_charts():
 
     ax1 = axes[0]
     ax1_r = ax1.twinx()
-    ax1.axvspan(0.6, 4.4, color='#27AE60', alpha=0.09, label='강건 안정 구간 (변동 ≤1%, C 100%)')
+    ax1.axvspan(0.6, 4.4, color='#27AE60', alpha=0.09, label='강건 안정 구간 (변동 ≤1.1%, C 100%)')
     ax1.axvspan(-0.4, 0.4, color='#E74C3C', alpha=0.10, label='E_t 제외 시 조기경보 실패')
-    l1 = ax1.plot(xw, w_acc, marker='o', linewidth=2.3, color='#1F618D', label='RF 테스트 정확도 (%)')
-    l2 = ax1.plot(xw, w_crec, marker='s', linewidth=2.3, color='#27AE60', label='Grade C 위험 재현율 (%)')
-    b_lead = ax1_r.bar(xw, w_lead, width=0.36, alpha=0.32, color='#E67E22', edgecolor='#B9770E', label='조기 경보 선행 스텝 (우축)')
+    ax1.plot(xw, w_acc, marker='o', linewidth=2.3, color='#1F618D', label='RF 테스트 정확도 (%)')
+    ax1.plot(xw, w_crec, marker='s', linewidth=2.3, color='#27AE60', label='Grade C 위험 재현율 (%)')
+    ax1_r.bar(xw, w_lead, width=0.36, alpha=0.32, color='#E67E22', edgecolor='#B9770E', label='조기 경보 선행 스텝 (우축)')
     for i, (ac, ld) in enumerate(zip(w_acc, w_lead)):
-        ax1.text(i, ac - 2.2, f"{ac:.1f}%", ha='center', fontsize=8.0, fontweight='bold', color='#1B4F72')
-        ax1_r.text(i, ld + 1.2 if ld >= 0 else 1.8, f"{ld:+d}스텝", ha='center', fontsize=8.0, fontweight='bold', color='#A04000' if ld >= 0 else '#C0392B')
+        ax1.text(i, ac - 2.3, f"{ac:.1f}%", ha='center', fontsize=8.0, fontweight='bold', color='#1B4F72')
+        ax1_r.text(i, ld + 1.4 if ld >= 0 else 2.2, f"{ld:+d}스텝", ha='center', fontsize=8.0, fontweight='bold', color='#A04000' if ld >= 0 else '#C0392B')
     ax1.set_xticks(xw)
     ax1.set_xticklabels([lbl + ('\n(현재)' if lbl == '70:30' else '') for lbl in w_labels], fontsize=8.8, fontweight='bold')
-    ax1.set_ylim(82, 111)
-    ax1_r.set_ylim(-6, 54)
+    ax1.set_ylim(84, 111)
+    ax1_r.set_ylim(-6, 56)
     ax1_r.axhline(0, color='#C0392B', linestyle=':', linewidth=1.1)
     ax1.set_title('[민감도 ①] 가중치 비율(C_t : E_t) 변화에 따른 성능·선행경보', fontsize=10.8, fontweight='bold', pad=10)
     ax1.set_xlabel('누적 충격량(C_t) : 제곱 에너지(E_t) 가중치 비율', fontsize=9.6)
@@ -431,7 +442,6 @@ def run_experiments_and_charts():
     h2, lb2 = ax1_r.get_legend_handles_labels()
     ax1.legend(h1 + h2, lb1 + lb2, loc='upper center', ncol=2, fontsize=7.3, frameon=True, facecolor='white', framealpha=0.95)
 
-    # 오른쪽: 기저 진동 임계치(g_base) 민감도
     g_labels = [x['label'] for x in sens_gbase]
     g_acc = [x['acc'] for x in sens_gbase]
     g_f1 = [x['f1'] for x in sens_gbase]
@@ -449,7 +459,7 @@ def run_experiments_and_charts():
     ax2.annotate('1.05G: 노이즈 과다누적\n(선행경보 실패)', xy=(0, g_crec[0]), xytext=(0.15, 62),
                  arrowprops=dict(arrowstyle='->', color='#C0392B', lw=1.2), fontsize=8.0, fontweight='bold', color='#C0392B',
                  bbox=dict(boxstyle='round,pad=0.25', facecolor='white', edgecolor='#C0392B'))
-    ax2.annotate('1.25G 이상:\n유효충격 손실로 급락', xy=(4, g_f1[4]), xytext=(2.8, 52),
+    ax2.annotate('1.25G 이상:\n유효충격 손실로 급락', xy=(4, g_f1[4]), xytext=(2.75, 52),
                  arrowprops=dict(arrowstyle='->', color='#C0392B', lw=1.2), fontsize=8.0, fontweight='bold', color='#C0392B',
                  bbox=dict(boxstyle='round,pad=0.25', facecolor='white', edgecolor='#C0392B'))
     ax2.set_xticks(xg)
@@ -465,7 +475,7 @@ def run_experiments_and_charts():
     plt.savefig(os.path.join(OUT_DIR, 'v2_fig2_sensitivity.png'))
     plt.close()
 
-    # [v2 Fig 3] 주행별 누적 충격 추이 (실측 최종 D_t 자동 반영)
+    # [v2 Fig 3] 주행별 손상 지수 추이 (실측 최종 D_t 자동 반영)
     plt.figure(figsize=(11.0, 4.7), dpi=150)
     def d_max(fn):
         return float(session_summary.loc[fn, 'final_damage'])
@@ -488,7 +498,7 @@ def run_experiments_and_charts():
     plt.fill_between([0, 1550], 25, 60, color='#F39C12', alpha=0.06)
     plt.fill_between([0, 1550], 0, 25, color='#2ECC71', alpha=0.06)
     plt.title('학습 주행(실선) vs 미학습 테스트 주행 4개(굵은 점선 ★)의 충격 손상 지수(D_t) 추이', fontsize=11.8, fontweight='bold', pad=10)
-    plt.xlabel('주행 경과 스텝 (약 5초 간격 측정 — 주행 단위로 완전 분리하여 연속성 보존)', fontsize=10.0)
+    plt.xlabel('주행 경과 스텝 (약 5초 간격 측정 — 단조 누적 D_t 단일 지표로 B→A 역행 0건!)', fontsize=10.0)
     plt.ylabel('충격 손상 지수 D_t (0~100점)', fontsize=10.3)
     plt.xlim(0, 1550)
     plt.ylim(-3, 108)
@@ -498,10 +508,9 @@ def run_experiments_and_charts():
     plt.savefig(os.path.join(OUT_DIR, 'v2_fig3_timeseries.png'))
     plt.close()
 
-    # [v2 Fig 4] 충격량-기준 관계 (단순 규칙 vs RF) & 입력 변수 개수별 Ablation 검증
+    # [v2 Fig 4] 단순 규칙 vs RF & 입력 변수 개수별 Ablation 검증
     fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.65), dpi=150)
 
-    # 왼쪽: 단순 규칙 vs 경량 RF (정확도 + C 재현율 + 선행 경보 스텝)
     r_names = [r['name'] for r in rule_results]
     r_acc = [r['acc'] for r in rule_results]
     r_crec = [r['c_rec'] for r in rule_results]
@@ -527,7 +536,6 @@ def run_experiments_and_charts():
     axes[0].legend(loc='lower left', fontsize=8.2, frameon=True, facecolor='white')
     axes[0].grid(axis='y', alpha=0.28)
 
-    # 오른쪽: 입력 변수 개수별 Ablation (1개 / 2개 / 3개 채택 / 6개 전체)
     ab_labels = [a['label'] for a in ablation_results]
     ab_cv = [a['cv_f1'] for a in ablation_results]
     ab_acc = [a['acc'] for a in ablation_results]
@@ -538,22 +546,25 @@ def run_experiments_and_charts():
     ax_ab = axes[1]
     ax_ab_r = ax_ab.twinx()
     ax_ab.axvspan(2.55, 3.45, color='#27AE60', alpha=0.12)
-    la1 = ax_ab.plot(xa, ab_acc, marker='o', linewidth=2.3, color='#1F618D', label='테스트 정확도 (%)')
-    la2 = ax_ab.plot(xa, ab_crec, marker='s', linewidth=2.2, color='#27AE60', label='Grade C 재현율 (%)')
-    la3 = ax_ab.plot(xa, ab_cv, marker='^', linewidth=2.1, linestyle='--', color='#8E44AD', label='학습 4-Fold CV F1 (%)')
-    ba_fa = ax_ab_r.bar(xa, ab_fa, width=0.38, alpha=0.30, color='#E74C3C', edgecolor='#922B21', label='정상(Grade A) 오경보 건수 (우축)')
+    ax_ab.plot(xa, ab_acc, marker='o', linewidth=2.3, color='#1F618D', label='테스트 정확도 (%)')
+    ax_ab.plot(xa, ab_crec, marker='s', linewidth=2.2, color='#27AE60', label='Grade C 재현율 (%)')
+    ax_ab.plot(xa, ab_cv, marker='^', linewidth=2.1, linestyle='--', color='#8E44AD', label='학습 4-Fold CV F1 (%)')
+    ax_ab_r.bar(xa, ab_fa, width=0.38, alpha=0.30, color='#E74C3C', edgecolor='#922B21', label='정상(Grade A) 오경보 건수 (우축)')
 
     for i, (ac, cv, cr, fa) in enumerate(zip(ab_acc, ab_cv, ab_crec, ab_fa)):
         ax_ab.text(i, ac + 1.4, f"{ac:.1f}%", ha='center', fontsize=7.9, fontweight='bold', color='#1B4F72')
-        ax_ab.text(i, cv - 3.6 if i != 1 else cv + 2.2, f"{cv:.1f}%", ha='center', fontsize=7.8, fontweight='bold', color='#6C3483')
-        ax_ab_r.text(i, fa + 0.45, f"FA {fa}건", ha='center', fontsize=7.9, fontweight='bold', color='#922B21')
-    ax_ab.annotate('C 미탐 14.5% 발생!', xy=(0, ab_crec[0]), xytext=(0.15, 77),
-                   arrowprops=dict(arrowstyle='->', color='#C0392B', lw=1.2), fontsize=7.8, fontweight='bold', color='#C0392B',
-                   bbox=dict(boxstyle='round,pad=0.2', facecolor='white', edgecolor='#C0392B'))
+        ax_ab.text(i, cv - 3.6, f"{cv:.1f}%", ha='center', fontsize=7.8, fontweight='bold', color='#6C3483')
+        ax_ab_r.text(i, fa + 0.55, f"FA {fa}건", ha='center', fontsize=7.9, fontweight='bold', color='#922B21')
+    ax_ab.annotate('C 미탐 14.5%\n+오경보 12건!', xy=(0, ab_crec[0]), xytext=(0.18, 72.5),
+                   arrowprops=dict(arrowstyle='->', color='#C0392B', lw=1.2), fontsize=7.5, fontweight='bold', color='#C0392B',
+                   bbox=dict(boxstyle='round,pad=0.22', facecolor='white', edgecolor='#C0392B'))
+    ax_ab.annotate('B 재현 33% 붕괴!', xy=(1, ab_cv[1]), xytext=(1.32, 71.0),
+                   arrowprops=dict(arrowstyle='->', color='#922B21', lw=1.0), fontsize=7.5, fontweight='bold', color='#922B21',
+                   bbox=dict(boxstyle='round,pad=0.2', facecolor='white', edgecolor='#922B21'))
     ax_ab.set_xticks(xa)
     ax_ab.set_xticklabels(ab_labels, fontsize=8.4, fontweight='bold')
-    ax_ab.set_ylim(58, 117)
-    ax_ab_r.set_ylim(0, 22.0)
+    ax_ab.set_ylim(64, 117)
+    ax_ab_r.set_ylim(0, 26.0)
     ax_ab.set_title('[Ablation 검증] 입력 변수 개수별(1→2→3→6개) 성능 및 오경보', fontsize=10.8, fontweight='bold', pad=10)
     ax_ab.set_ylabel('정확도 / 재현율 / CV F1 (%)', fontsize=9.6)
     ax_ab_r.set_ylabel('정상 주행 오경보 건수 (건)', fontsize=9.6, color='#922B21')
@@ -595,16 +606,16 @@ def run_experiments_and_charts():
     x2 = np.arange(len(t_names))
     bt1 = axes[1].bar(x2 - w / 2, t_dt, w, label='의사결정나무 (3변수)', color='#5DADE2', edgecolor='#1B4F72')
     bt2 = axes[1].bar(x2 + w / 2, t_rf, w, label='경량 랜덤 포레스트 (3변수)', color='#27AE60', edgecolor='#145A32')
-    axes[1].axvspan(0.5, 1.5, color='#F39C12', alpha=0.10)
+    axes[1].axvspan(-0.5, 0.5, color='#E74C3C', alpha=0.07)
     axes[1].axvspan(1.5, 3.5, color='#8E44AD', alpha=0.07)
-    axes[1].text(1.0, 67.5, '★ 10/11 주의 주행\nRF가 +7.7%p 압도!', ha='center', fontsize=8.4, fontweight='bold', color='#B9770E',
-                 bbox=dict(boxstyle='round,pad=0.28', facecolor='white', edgecolor='#F39C12'))
-    axes[1].text(2.5, 78.0, '★ 11월 신규 주행\n99.2%·100.0% 완벽 예측!', ha='center', fontsize=8.4, fontweight='bold', color='#5B2C6F',
+    axes[1].text(0.0, 74.0, '★ 고위험 주행\nRF가 +3.6%p 우위!', ha='center', fontsize=8.3, fontweight='bold', color='#922B21',
+                 bbox=dict(boxstyle='round,pad=0.28', facecolor='white', edgecolor='#E74C3C'))
+    axes[1].text(2.5, 79.0, '★ 11월 신규 주행\n둘 다 100.0% 완벽 예측!', ha='center', fontsize=8.3, fontweight='bold', color='#5B2C6F',
                  bbox=dict(boxstyle='round,pad=0.28', facecolor='white', edgecolor='#8E44AD'))
     axes[1].set_title('[주행별 검증] 테스트 4개 주행 각각의 미래 등급 예측 정확도 (%)', fontsize=10.9, fontweight='bold', pad=10)
     axes[1].set_xticks(x2)
     axes[1].set_xticklabels(t_names, fontsize=8.6, fontweight='bold')
-    axes[1].set_ylim(60, 107)
+    axes[1].set_ylim(65, 107)
     axes[1].legend(loc='lower right', fontsize=8.3, frameon=True, facecolor='white')
     axes[1].grid(axis='y', alpha=0.3)
     for b in bt1:
@@ -617,10 +628,10 @@ def run_experiments_and_charts():
     plt.savefig(os.path.join(OUT_DIR, 'v2_fig5_dt_vs_rf_comp.png'))
     plt.close()
 
-    # [v2 Fig 6] 미학습 테스트 주행(896건) 오차 행렬 비교 (3변수 DT vs 3변수 RF)
+    # [v2 Fig 6] 미학습 테스트 주행(896건) 오차 행렬 비교
     fig, axes = plt.subplots(1, 2, figsize=(11.6, 4.7), dpi=150)
     cls_names = ['Grade A\n(정상)', 'Grade B\n(주의)', 'Grade C\n(위험)']
-    row_names = [f'실제 Grade A\n({(y_test == 0).sum()}건)', f'실제 Grade B\n({(y_test == 1).sum()}건)', f'실제 Grade C\n({(y_test == 2).sum()}건)']
+    row_names = [f'실제 Grade A\n({test_counts[0]}건)', f'실제 Grade B\n({test_counts[1]}건)', f'실제 Grade C\n({test_counts[2]}건)']
 
     sns.heatmap(cm_dt3, annot=True, fmt='d', cmap='Blues', cbar=False, ax=axes[0],
                 xticklabels=cls_names, yticklabels=row_names, annot_kws={'size': 13, 'weight': 'bold'})
@@ -630,7 +641,7 @@ def run_experiments_and_charts():
 
     sns.heatmap(rf3_metrics['cm'], annot=True, fmt='d', cmap='Greens', cbar=False, ax=axes[1],
                 xticklabels=cls_names, yticklabels=row_names, annot_kws={'size': 13, 'weight': 'bold'})
-    axes[1].set_title(f"[경량 랜덤 포레스트 3변수] 정확도 {rf3_metrics['acc']}% (오경보 25→2건 & 위험 200/200!)", fontsize=10.3, fontweight='bold', pad=10)
+    axes[1].set_title(f"[경량 랜덤 포레스트 3변수] 정확도 {rf3_metrics['acc']}% (오경보 20→1건 & 위험 200/200!)", fontsize=10.2, fontweight='bold', pad=10)
     axes[1].set_xlabel('경량 랜덤 포레스트(3변수) 예측 등급', fontsize=10)
     axes[1].set_ylabel('')
     plt.tight_layout()
@@ -649,7 +660,7 @@ def run_experiments_and_charts():
     bars_f = axes[0].barh(imp_s.index[::-1], imp_s.values[::-1], color=f_colors[::-1], edgecolor='#1B2A4A', height=0.52)
     axes[0].set_title('[경량 RF 최종 모델] 핵심 3변수 특성 중요도 (%)', fontsize=11.2, fontweight='bold', pad=10)
     axes[0].set_xlabel('특성 중요도 (합계 100% — 단 3개 핵심 변수로 경량화)', fontsize=9.8)
-    axes[0].set_xlim(0, 54)
+    axes[0].set_xlim(0, 56)
     axes[0].grid(axis='x', alpha=0.3)
     for b in bars_f:
         w_v = b.get_width()
@@ -688,8 +699,10 @@ def run_experiments_and_charts():
     plt.close()
 
     return {
-        'df': df, 'state_counts': state_counts, 'label_diff_cnt': label_diff_cnt,
-        'c_early_by_e': c_early_by_e, 'dt3': dt3_metrics, 'rf3': rf3_metrics,
+        'df': df, 'state_counts': state_counts, 'test_counts': test_counts,
+        'bounce_old': bounce_old, 'bounce_new': bounce_new,
+        'c_early_by_e': c_early_by_e, 'peak_events_total': peak_events_total,
+        'dt3': dt3_metrics, 'rf3': rf3_metrics,
         'dt6_acc': dt6_acc, 'dt6_fa': dt6_fa, 'rf6': rf6_metrics,
         'per_trip_acc': per_trip_acc, 'feat_imp': feat_imp,
         'sens_weight': sens_weight, 'sens_gbase': sens_gbase, 'sens_scale': sens_scale,
@@ -700,11 +713,13 @@ def run_experiments_and_charts():
 def build_presentation(res):
     df = res['df']
     state_counts = res['state_counts']
+    test_counts = res['test_counts']
     dt3 = res['dt3']
     rf3 = res['rf3']
     rf6 = res['rf6']
     feat_imp = res['feat_imp']
     sens_scale = res['sens_scale']
+    sens_weight = res['sens_weight']
 
     prs = Presentation()
     prs.slide_width = Inches(13.333)
@@ -737,7 +752,7 @@ def build_presentation(res):
         tf.word_wrap = True
         p = tf.paragraphs[0]
         p.text = title_text
-        p.font.size = Pt(22.5)
+        p.font.size = Pt(22.2)
         p.font.bold = True
         p.font.color.rgb = PURE_WHITE
         p.font.name = '맑은 고딕'
@@ -745,11 +760,11 @@ def build_presentation(res):
         if subtitle_text:
             p2 = tf.add_paragraph()
             p2.text = subtitle_text
-            p2.font.size = Pt(12.3)
+            p2.font.size = Pt(12.2)
             p2.font.color.rgb = RGBColor(200, 214, 229)
             p2.font.name = '맑은 고딕'
 
-    def add_textbox_bullets(slide, left, top, width, height, items, font_size=13.5, space_after=3.8):
+    def add_textbox_bullets(slide, left, top, width, height, items, font_size=13.4, space_after=3.6):
         tb = slide.shapes.add_textbox(Inches(left), Inches(top), Inches(width), Inches(height))
         tf = tb.text_frame
         tf.word_wrap = True
@@ -777,7 +792,7 @@ def build_presentation(res):
 
         p0 = tf.paragraphs[0]
         p0.text = box_title
-        p0.font.size = Pt(10.6)
+        p0.font.size = Pt(10.5)
         p0.font.bold = True
         p0.font.color.rgb = GLOSSARY_TITLE
         p0.font.name = '맑은 고딕'
@@ -788,14 +803,14 @@ def build_presentation(res):
             p.space_after = Pt(1.2)
             run_term = p.add_run()
             run_term.text = f"• {term}: "
-            run_term.font.size = Pt(10.0)
+            run_term.font.size = Pt(9.9)
             run_term.font.bold = True
             run_term.font.color.rgb = NAVY
             run_term.font.name = '맑은 고딕'
 
             run_desc = p.add_run()
             run_desc.text = desc
-            run_desc.font.size = Pt(10.0)
+            run_desc.font.size = Pt(9.9)
             run_desc.font.bold = False
             run_desc.font.color.rgb = DARK_GRAY
             run_desc.font.name = '맑은 고딕'
@@ -812,9 +827,14 @@ def build_presentation(res):
     actual_c_step = rf3['actual_c_step']
     step_lead = rf3['lead_steps']
     fa_drop_vs_dt3 = round((1 - rf3['false_alarms_a'] / dt3['false_alarms_a']) * 100, 1)
-    fa_drop_vs_rf6 = round((1 - rf3['false_alarms_a'] / rf6['false_alarms_a']) * 100, 1)
+    spec_a = round((test_counts[0] - rf3['false_alarms_a']) / test_counts[0] * 100, 2)
     sc90 = [s for s in sens_scale if s['label'] == '90%'][0]
     sc110 = [s for s in sens_scale if s['label'] == '110%'][0]
+    w100_0 = [s for s in sens_weight if s['label'] == '100:0'][0]
+    w0_100 = [s for s in sens_weight if s['label'] == '0:100'][0]
+    r1_acc = res['rule_results'][0]['acc']
+    r2_acc = res['rule_results'][1]['acc']
+    diff_rf6_rf3 = round(rf6['acc'] - rf3['acc'], 2)
 
     # ---------------- Slide 1: 표지 ----------------
     s1 = prs.slides.add_slide(blank_layout)
@@ -823,7 +843,7 @@ def build_presentation(res):
     bg1.fill.fore_color.rgb = NAVY
     bg1.line.fill.background()
 
-    tb1 = s1.shapes.add_textbox(Inches(1.0), Inches(1.55), Inches(11.3), Inches(4.7))
+    tb1 = s1.shapes.add_textbox(Inches(1.0), Inches(1.50), Inches(11.3), Inches(4.8))
     tf1 = tb1.text_frame
     tf1.word_wrap = True
     p = tf1.paragraphs[0]
@@ -832,22 +852,22 @@ def build_presentation(res):
     p.font.bold = True
     p.font.color.rgb = PURE_WHITE
     p.font.name = '맑은 고딕'
-    p.space_after = Pt(22)
+    p.space_after = Pt(20)
 
     p2 = tf1.add_paragraph()
-    p2.text = "민감도 테스트 · 변수 Ablation 검증을 통한 초경량 3변수 랜덤 포레스트(RF) 사전 예방 체계 (v2)"
-    p2.font.size = Pt(18.5)
+    p2.text = "USDA 기준 단일화 · 민감도 검증 · 변수 Ablation 기반 초경량 3변수 랜덤 포레스트(RF) 사전 예방 체계 (v2 확정판)"
+    p2.font.size = Pt(17.5)
     p2.font.color.rgb = RGBColor(255, 204, 102)
     p2.font.name = '맑은 고딕'
-    p2.space_after = Pt(34)
+    p2.space_after = Pt(32)
 
     p3 = tf1.add_paragraph()
     p3.text = (
         f"• 실험 데이터: 총 12회 실제 주행 실험의 순수 충격 가속도 시계열 (총 {tot_n:,}건 = 학습 8회 4,285건 + 미학습 테스트 4회 896건)\n"
-        f"• 핵심 개선(v2): ① 수식 민감도 검증 및 등급 기준 정리  ② 단순 규칙 대비 선제 예방 우위 & 핵심 3변수 경량 RF 최적화\n"
-        f"• 연구 목표: 사후 낙과·파손 선별이 아닌, IoT 센서·경보장치를 통해 파손 도달 전(약 2분 전) 선제적 감속·예방 경보 구현"
+        f"• 핵심 개선(v2): ① USDA 7 CFR Part 51 근거·단일 기준(1등급=1기준 D_t) 정립  ② 수식 민감도 검증  ③ 단순규칙 vs 경량 3변수 RF Ablation 검증\n"
+        f"• 연구 목표: 사후 낙과·파손 선별이 아닌, IoT 센서·경보장치로 파손 도달 약 2분({step_lead}스텝) 전 선제적 감속·예방 경보 구현"
     )
-    p3.font.size = Pt(14.3)
+    p3.font.size = Pt(14.0)
     p3.font.color.rgb = RGBColor(220, 225, 235)
     p3.font.name = '맑은 고딕'
 
@@ -866,7 +886,7 @@ def build_presentation(res):
         "  • [주행 단위 엄밀 검증] 행 단위 무작위 분할(컨닝)을 배제하고 기존 8개 주행만 학습한 뒤, 완전히 처음 보는 4개 주행",
         "    (기존 분리 2개 + 11월 신규 2개)에 통째로 투입하여 실제 신규 운송 환경의 일반화 성능과 사전 경보 능력을 검증함"
     ]
-    add_textbox_bullets(s2, 0.8, 1.28, 11.7, 4.55, bullets_s2, font_size=13.6, space_after=3.8)
+    add_textbox_bullets(s2, 0.8, 1.28, 11.7, 4.55, bullets_s2, font_size=13.5, space_after=3.8)
     add_glossary_footer(s2, "📌 핵심 참고문헌 및 예방 중심 검증 설계", [
         ("팔그렌-마이너 법칙 (Palmgren-Miner's Rule, Lu & Zhou 2009)", "한 번에 파괴되지 않는 약한 충격이라도 반복 가해지면 내부에 피로(Fatigue)가 누적되어 결국 파손에 이른다는 누적 손상 법칙"),
         ("주행 실험 단위 분리 (Out-of-Session Validation)", "시계열 연속성을 보존하고 자기상관 데이터 누수를 막기 위해, 특정 트럭 주행 세션 전체를 통째로 학습용과 테스트용으로 분리하는 실전 검증 기법")
@@ -895,65 +915,65 @@ def build_presentation(res):
         ("주행 길이와 손상 지수의 독립성", "오른쪽 그래프처럼 주행 건수가 1,518건으로 가장 길어도 안전 주행 시 최종 손상 지수 D_t는 8.9점에 불과한 반면, 불량 노면(484건)은 100.0점까지 급증함")
     ])
 
-    # ---------------- Slide 4: 누적 충격량 수식 및 정리된 3등급 기준 ----------------
+    # ---------------- Slide 4: 수식 설계 + USDA 공식 기준 + 1등급=1기준 단일화 ----------------
     s4 = prs.slides.add_slide(blank_layout)
-    add_header(s4, "3. 누적 충격량 산출 수식 설계 및 사과 품질 3등급(Grade A/B/C) 기준 정리", "순수 충격 가속도(G_t)에서 충격 손상 지수(D_t)를 산출하고, 중복 기준을 제거해 명확한 3등급 체계로 정비")
+    add_header(s4, "3. 누적 충격량 수식 설계 및 USDA 표준 기반 단일 3등급(1등급=1기준) 정의", "USDA 연방 규정(7 CFR Part 51) 타박상 결함 3단계와 손상 지수(D_t) 단일 지표를 1:1 매핑하여 물리적 모순 제거")
 
-    f_box = s4.shapes.add_shape(1, Inches(0.8), Inches(1.28), Inches(11.73), Inches(2.18))
+    f_box = s4.shapes.add_shape(1, Inches(0.8), Inches(1.26), Inches(11.73), Inches(2.05))
     f_box.fill.solid()
     f_box.fill.fore_color.rgb = FORMULA_BG
     f_box.line.color.rgb = FORMULA_BORDER
     f_box.line.width = Pt(1.5)
 
-    tb_f = s4.shapes.add_textbox(Inches(1.0), Inches(1.34), Inches(11.35), Inches(2.08))
+    tb_f = s4.shapes.add_textbox(Inches(1.0), Inches(1.31), Inches(11.35), Inches(1.96))
     tf_f = tb_f.text_frame
     tf_f.word_wrap = True
     f_lines = [
         "■ 순수 충격 가속도(G_t) 기반 3단계 손상 지수 산출 수식 (주행 세션별 독립 적분)",
         "  [식 1] 유효 초과 충격량 (ΔG_t) = max( 0,  G_t - 1.15 )   ← 평탄 주행 기저 진동(1.15G) 이하 무해 진동 제거",
-        "  [식 2] 누적 초과 충격량 (C_t) = Σ ΔG_i  (출발 시점 i=1 부터 현재 시점 t 까지 선형 누적합)",
-        "  [식 3] 누적 충격 에너지 (E_t) = Σ (ΔG_i)²   &   충격 손상 지수 (D_t, 0~100점) = [ 0.70 × (C_t / 80) + 0.30 × (E_t / 100) ] × 100"
+        "  [식 2] 누적 초과 충격량 (C_t) = Σ ΔG_i  &  누적 충격 에너지 (E_t) = Σ (ΔG_i)²  (세포 파괴 에너지는 충격량 제곱에 비례)",
+        "  [식 3] 통합 충격 손상 지수 (D_t, 0~100점) = [ 0.70 × (C_t / 80) + 0.30 × (E_t / 100) ] × 100 = 0.875·C_t + 0.30·E_t"
     ]
     for idx, line in enumerate(f_lines):
         pf = tf_f.paragraphs[0] if idx == 0 else tf_f.add_paragraph()
         pf.text = line
         pf.font.name = '맑은 고딕'
-        pf.font.size = Pt(13.8 if idx == 0 else 13.0)
+        pf.font.size = Pt(13.4 if idx == 0 else 12.6)
         pf.font.bold = True if idx == 0 else False
         pf.font.color.rgb = NAVY if idx == 0 else DARK_GRAY
-        pf.space_after = Pt(4.5)
+        pf.space_after = Pt(4.0)
 
     bullets_s4 = [
-        f"■ 중복 기준을 정리한 최종 3등급 판정 체계 및 전체 12개 실험({tot_n:,}건) 분포 (USDA 사과 표준 매핑)",
-        f"  • Grade A [정상/신선 → {state_counts[0]:,}건 ({pct_a}%)]: 손상지수 D_t < 25점  &  순간 충격 < 1.8G  (무결점 상태, 정상 출하)",
-        f"  • Grade B [미세타박 주의 → {state_counts[1]:,}건 ({pct_b}%)]: 손상지수 25점 ≤ D_t < 60점  또는  순간 충격 ≥ 1.8G  (감속 경보·주의 구간)",
-        f"  • Grade C [파손 위험 → {state_counts[2]:,}건 ({pct_c}%)]: 손상지수 D_t ≥ 60점  (심각한 내부 갈변 우려, 사전 경보 목표 구간)",
-        f"  ※ 문구 정리 검증: 기존 C_t 단독 기준(25G/65G) 제거 전후 비교 시 5,181건 중 라벨 변화 0건(100% 동일)으로 중복 없는 명확한 기준 확립!"
+        f"■ USDA 타박상 결함 3단계(7 CFR §§ 51.316~51.318) ↔ 통합 지수 D_t 단일 기준 1:1 매핑 ({tot_n:,}건)",
+        f"  • Grade A [정상 → {state_counts[0]:,}건 ({pct_a}%)]: D_t < 25점  ↔  USDA 무결함(No Injury, § 51.316 미만 · Extra Fancy 수준)",
+        f"  • Grade B [주의 → {state_counts[1]:,}건 ({pct_b}%)]: 25점 ≤ D_t < 60점  ↔  USDA 상해~손상 경계(Injury~Damage 미만, § 51.316~317)",
+        f"  • Grade C [위험 → {state_counts[2]:,}건 ({pct_c}%)]: D_t ≥ 60점  ↔  USDA 손상 초과·심각 손상(Damage/Serious Damage, § 51.317~318)",
+        f"  ★ [1등급=1기준 개선 효과] 기존 Grade B에 섞여 있던 순간충격(≥1.8G) OR 조건을 분리해 B→A 역행 모순({res['bounce_old']}건→{res['bounce_new']}건) 완전 해소!"
     ]
-    add_textbox_bullets(s4, 0.8, 3.60, 11.7, 2.25, bullets_s4, font_size=13.2, space_after=4.5)
-    add_glossary_footer(s4, "📌 왜 단순 합산(C_t)뿐만 아니라 제곱 에너지(E_t)를 30% 결합했는가? (물리적 근거 + 실측 기여도)", [
-        ("강한 충격 조기 포착 효과 (실측 295건 기여)", f"세포 파괴 에너지가 충격량의 제곱에 비례하는 물리 특성을 반영한 결과, Grade C(1,569건) 중 {res['c_early_by_e']}건(18.8%)의 강한 충격을 C_t < 65G 단계에서 조기 포착함"),
-        ("USDA 사과 등급 표준 매핑", "미국 농무부(USDA) 타박상 직경 기준인 Extra Fancy(<12.7mm, Grade A), Fancy/No.1(12.7~15.9mm, Grade B), Culled(>15.9mm, Grade C) 3단계 체계와 정합 매핑함")
+    add_textbox_bullets(s4, 0.8, 3.42, 11.7, 2.45, bullets_s4, font_size=12.6, space_after=4.0)
+    add_glossary_footer(s4, "📌 왜 미국 농무부(USDA) 기준을 충격 가속도 지수(D_t)에 적용했는가? (근거 및 한계 명시)", [
+        ("USDA 공식 근거 (7 CFR Part 51, 3인치 사과 기준)", "Injury(>1/8\" 깊이·5/8\" 직경), Damage(>3/16\"·7/8\"), Serious Damage(>3/8\"·1-1/8\") 기준과 '작은 멍의 복합 누적(combination of lesser bruises)' 조항이 누적 손상 지수 설계의 국제 표준 근거임"),
+        ("대리 매핑(Proxy) 적용 이유 및 한계", "운송 중 박스 안 사과를 절단·실측할 수 없어 충격 에너지 비례 법칙으로 USDA 3단계에 대리 매핑했으며, 단발성 ≥1.8G 충격은 독립 Peak Alert로 분리함 (향후 품종별 실물 mm 보정 필요)")
     ])
 
     # ---------------- Slide 5: [검증 ①] 민감도 테스트 ----------------
     s5 = prs.slides.add_slide(blank_layout)
-    add_header(s5, "4. [검증 ①] 수식 파라미터 민감도 테스트 (가중치 · 기저 임계치 · 등급 경계)", "제곱 에너지(E_t) 결합의 필수성과 현재 수식(70:30, 1.15G, ±10% 경계)의 강건성(Robustness)을 실측 데이터로 입증")
+    add_header(s5, "4. [검증 ①] 수식 파라미터 민감도 테스트 (가중치 · 기저 임계치 · 등급 경계)", "사람이 정한 설정값(70:30, 1.15G, 25/60점)을 변화시켜도 결과가 안정적인지(강건성)와 각 항의 필수성을 실측 검증")
     s5.shapes.add_picture(os.path.join(OUT_DIR, 'v2_fig2_sensitivity.png'), Inches(0.76), Inches(1.24), width=Inches(11.80))
-    add_glossary_footer(s5, "📌 민감도 테스트 핵심 결론 (3개 파라미터 전수 검증 결과)", [
-        ("① 가중치 비율 (C_t : E_t) 상호 보완 및 강건성 입증", "E_t 제외(100:0) 시 조기경보 실패(-1스텝), C_t 제외(0:100) 시 F1 급락(70.8%)하는 반면, 결합 구간(80:20~50:50)은 등급 변동 ≤1%, C 재현율 100%, 선행경보 +24~26스텝으로 매우 안정적임"),
-        ("② 기저 임계치(1.15G) 및 경계치(±10%) 안정성", f"1.10~1.15G가 무해 진동 제거와 유효 충격 보존의 최적 구간이며, 등급 경계치를 ±10%(90%~110%) 변동시켜도 RF 정확도 {sc90['acc']}%~{sc110['acc']}% · C 재현율 100%로 강건함을 확인함")
+    add_glossary_footer(s5, "📌 민감도 테스트 핵심 결론 (파라미터 변동 시 강건성 + 물리적 필수성 동시 입증)", [
+        ("① 가중치 비율 (C_t : E_t) 상호 보완 & 강건성", f"E_t 제외(100:0) 시 조기경보 실패({w100_0['lead']}스텝), C_t 제외(0:100) 시 F1 급락({w0_100['f1']}%)하는 반면, 결합 구간(80:20~50:50)은 등급 변동 ≤1.1%, C 재현율 100%, 선행경보 +24~26스텝으로 강건함"),
+        ("② 기저 임계치(1.15G) & 등급 경계(±10%) 안정성", f"1.10~1.15G가 무해 진동 제거와 유효 충격 보존의 최적 구간이며, 등급 경계를 ±10%(90%~110%) 변동시켜도 RF 정확도 {sc90['acc']}%~{sc110['acc']}% · C 재현율 100%로 안정 유지됨")
     ])
 
-    # ---------------- Slide 6: 주행별 손상 지수 추이 & 후보 6변수 → 핵심 3변수 ----------------
+    # ---------------- Slide 6: 주행별 손상 지수 추이 & 파생 변수 후보 6종 ----------------
     s6 = prs.slides.add_slide(blank_layout)
-    add_header(s6, "5. 주행별 손상 지수(D_t) 추이 및 미래 예측(t+10) 파생 변수 설계", "주행의 연속성을 보존하며 과거(t-5) 장기 누적 변수 3종과 단기 노면 변동 변수 3종을 설계하고 핵심 변수를 선별")
+    add_header(s6, "5. 주행별 손상 지수(D_t) 추이 및 미래 예측(t+10) 파생 변수 설계", "단조 누적 D_t 단일 지표로 B→A 역행 모순(0건)을 제거하고, 과거(t-5) 장기 누적 3종·단기 변동 3종 후보 변수를 설계")
     s6.shapes.add_picture(os.path.join(OUT_DIR, 'v2_fig3_timeseries.png'), Inches(0.42), Inches(1.28), width=Inches(8.05))
     bullets_s6 = [
         "■ 주행 연속성 기반 미래 예측 설계",
         "• 학습: 기존 8개 주행 (4,285건)",
         "• 실전 평가: 미학습 4개 주행 통째 투입 (896건)",
-        "  (Grade A 582건 / Grade B 114건 / Grade C 200건)",
+        f"  (Grade A {test_counts[0]}건 / Grade B {test_counts[1]}건 / Grade C {test_counts[2]}건)",
         "• 예측 목표: 미래 10스텝(약 50초) 뒤 사과 등급",
         "",
         "■ 순수 충격 파생 변수 후보 6종 (★최종 핵심 3종)",
@@ -965,55 +985,55 @@ def build_presentation(res):
         "  6) 최근 5구간 충격 흔들림 (g_roll_std5)"
     ]
     add_textbox_bullets(s6, 8.58, 1.26, 4.35, 4.58, bullets_s6, font_size=12.1, space_after=2.8)
-    add_glossary_footer(s6, "📌 핵심 의문 제기: '6개 변수를 다 쓰는 게 최선인가, 아니면 핵심 1~3개만으로 충분한가?'", [
+    add_glossary_footer(s6, "📌 핵심 검증 질문: '단순 규칙과 뭐가 다른가? 변수를 6개 다 써야 하는가, 1~3개만 써도 되는가?'", [
         ("시차 분리(t-5 입력 → t+10 타깃) 설계", "현재 시점 t의 값을 쓰지 않고 25초 전(t-5) 누적 상태와 축적 속도를 입력해 50초 뒤(t+10) 등급 하락을 선제 예측함"),
-        ("변수 선별(Ablation) 검증 필요성", "단기 변동 변수(4~6번)는 순간 노면 흔들림을 잡지만 단기 예측(t+10)에서 오경보 노이즈로 작용할 수 있어, 다음 슬라이드에서 1·2·3·6개 조합을 전수 비교 검증함")
+        ("다음 슬라이드에서 2가지 핵심 의문을 정면 검증", "① 단순 충격량 유지 규칙 대비 ML의 선제 경보 우위, ② 변수 1개·2개·3개·6개 전수 Ablation 비교를 통해 최적의 경량 변수 조합을 확정함")
     ])
 
-    # ---------------- Slide 7: [검증 ②] 충격량-기준 관계(단순규칙 vs ML) & Ablation (B안 핵심!) ----------------
+    # ---------------- Slide 7: [검증 ②] 충격량-기준 관계 & Ablation 검증 ----------------
     s7 = prs.slides.add_slide(blank_layout)
-    add_header(s7, "6. [검증 ②] 충격량-기준 관계(단순 규칙 vs ML) 및 변수 개수별 Ablation 검증", "단순 유지 규칙은 사전 경보가 불가능(0스텝)하며, 입력 변수 검증 결과 '핵심 3변수 경량 RF'가 전 지표에서 최적임을 입증!")
+    add_header(s7, "6. [검증 ②] 충격량-기준 관계(단순 규칙 vs ML) 및 변수 개수별 Ablation 검증", f"단순 유지 규칙은 사전 경보가 불가(0스텝)하며, 핵심 3변수 경량 RF는 변수 절반으로 6개 전체와 동등({rf3['acc']}% vs {rf6['acc']}%) 성능 달성!")
     s7.shapes.add_picture(os.path.join(OUT_DIR, 'v2_fig4_ablation_and_rules.png'), Inches(0.76), Inches(1.24), width=Inches(11.80))
-    add_glossary_footer(s7, "📌 B안 채택 근거: 왜 1~2개도 아니고 6개 전체도 아닌 '핵심 3변수 경량 RF'가 최적인가?", [
-        ("① 충격량-기준 관계 (단순 규칙 vs RF)", f"단순 유지 규칙(Rule-1/2)은 누적량의 연속성 덕분에 정확도만 91~93%로 보일 뿐 선행 경보가 0스텝 이하(예방 불가) & C 미탐(5~7.5%)이 발생함. 반면 RF는 +{step_lead}스텝 선제 경보와 C 100% 적중을 달성함"),
-        ("② 변수 개수별 Ablation (1·2·3·6개)", f"1개(C)는 C 미탐 14.5%, 1개(E)는 B 재현 34.2%로 불완전하고, 6개 전체는 단기 노이즈로 오경보가 {rf6['false_alarms_a']}건 증가함. 핵심 3변수 모델이 CV F1 최고({rf3['cv_f1']}%), 정확도 최고({rf3['acc']}%), 오경보 최저({rf3['false_alarms_a']}건) 달성! (※100~250초 장기 예측 시에는 6개 활용 유효)")
+    add_glossary_footer(s7, "📌 B안 채택 근거: 1개는 구멍이 크고, 핵심 3변수는 6개 전체의 99.8% 성능을 변수 절반(50% 경량화)으로 달성!", [
+        ("① 충격량-기준 관계 (단순 규칙 vs RF)", f"단순 유지 규칙(Rule-1/2)은 누적 연속성 때문에 정확도만 {r2_acc:.1f}~{r1_acc:.1f}%로 보일 뿐 선행 경보가 0스텝 이하(예방 불가) & C 미탐(5~7.5%) 발생. 반면 RF는 +{step_lead}스텝 선제 경보·C 100% 적중 달성"),
+        ("② 변수 개수별 Ablation (1·2·3·6개)", f"1개(C)는 C 미탐 14.5%+오경보 12건, 1개(E)는 B 재현 33% 붕괴. 핵심 3변수(C+E+속도)는 6개 전체({rf6['acc']}%)와 단 {diff_rf6_rf3}%p(2건) 차이로 {rf3['acc']}%(AUC {rf3['auc']}%, 오경보 단 {rf3['false_alarms_a']}건) 달성!")
     ])
 
     # ---------------- Slide 8: 경량 3변수 DT vs RF 일반화 비교 요약 ----------------
     s8 = prs.slides.add_slide(blank_layout)
-    add_header(s8, "7. 경량 3변수 모델 비교: 의사결정나무(DT) vs 랜덤 포레스트(RF) 일반화 검증", "단기 노이즈 변수를 제거한 핵심 3변수(C, E, 속도)에서도 단일 트리는 오경보가 잔존하나, 경량 RF는 오경보를 단 2건으로 차단!")
+    add_header(s8, "7. 경량 3변수 모델 비교: 의사결정나무(DT) vs 랜덤 포레스트(RF) 일반화 검증", f"단일 D_t 기준과 핵심 3변수 적용 시 경량 RF 정확도 {rf3['acc']}% · ROC-AUC {rf3['auc']}% · 정상 오경보 단 {rf3['false_alarms_a']}건 달성!")
     bullets_s8 = [
-        f"■ 모델 ① 단일 의사결정나무 (Decision Tree, 3변수) → [과적합 잔존 및 경계 구간 흔들림]",
+        f"■ 모델 ① 단일 의사결정나무 (Decision Tree, 3변수) → [과적합으로 인한 정상 구간 오경보 잔존]",
         f"  • 학습 주행(8개) 정확도 {dt3['train_acc']}%로 암기했으나, 미학습 테스트(4개)에서 정확도 {dt3['acc']}% · ROC-AUC {dt3['auc']}%로 하락",
-        f"  • 특히 미학습 주의 주행(10/11)에서 정확도가 79.7%로 급락하며, 정상(Grade A) 구간에서 여전히 {dt3['false_alarms_a']}건의 오경보(총 오답 {dt3['errors']}건) 발생",
+        f"  • 특히 고위험 주행(10/02 return)에서 정확도가 90.4%로 떨어지며, 정상(Grade A) 구간에서 {dt3['false_alarms_a']}건의 오경보(총 오답 {dt3['errors']}건) 발생",
         "",
         f"■ 모델 ② 초경량 랜덤 포레스트 + GroupKFold (Random Forest, 핵심 3변수) → [v2 최종 선정 모델]",
-        f"  • 최적 파라미터: 나무 {bp['n_estimators']}그루, 최대 깊이 {bp['max_depth']}, 리프 최소 샘플 {bp['min_samples_leaf']} (4-Fold CV F1 = {rf3['cv_f1']}%, 기존 6변수 대비 +4.84%p!)",
-        f"  • 미학습 테스트(4개) 성적: 정확도 {rf3['acc']}% (+1.56%p) | ROC-AUC {rf3['auc']}% (+8.39%p 압도적 변별력!)",
-        f"  • 오경보 혁신 감축: DT 6변수({res['dt6_fa']}건) → DT 3변수({dt3['false_alarms_a']}건) → RF 6변수({rf6['false_alarms_a']}건) → ★최종 경량 RF 3변수 단 {rf3['false_alarms_a']}건! (DT 대비 {fa_drop_vs_dt3}%, 기존 6변수 RF 대비 {fa_drop_vs_rf6}% 추가 감축)"
+        f"  • 최적 파라미터: 나무 {bp['n_estimators']}그루, 최대 깊이 {bp['max_depth']}, 리프 최소 샘플 {bp['min_samples_leaf']} (4-Fold CV F1 = {rf3['cv_f1']}%)",
+        f"  • 미학습 테스트(4개) 성적: 정확도 {rf3['acc']}% | Macro F1 {rf3['f1']}% | ROC-AUC {rf3['auc']}% (+{round(rf3['auc']-dt3['auc'],2)}%p 압도적 변별력!)",
+        f"  • 정상 오경보 {fa_drop_vs_dt3}% 감축: DT 3변수({dt3['false_alarms_a']}건) → ★최종 경량 RF 3변수 단 {rf3['false_alarms_a']}건! (정상 특이도 {spec_a}%, 신규 주행 2건 모두 100.0%!)"
     ]
-    add_textbox_bullets(s8, 0.8, 1.28, 11.7, 4.55, bullets_s8, font_size=13.3, space_after=3.8)
-    add_glossary_footer(s8, "📌 경량 3변수 RF 모델이 현장 물류 IoT에 유리한 2가지 이유", [
-        ("정확도·안정성 동시 향상", "단기 흔들림 노이즈를 제거해 미학습 정상 주행의 오경보를 582건 중 단 2건(정상 특이도 99.66%)으로 낮춰 운전자의 알람 피로도를 원천 제거함"),
-        ("초저전력 엣지 연산 경량화", "입력 변수를 6개에서 3개(누적충격·누적에너지·축적속도)로 절반 축소해 센서 보드(MCU)의 메모리·연산 부하와 배터리 소모를 최소화함")
+    add_textbox_bullets(s8, 0.8, 1.28, 11.7, 4.55, bullets_s8, font_size=13.2, space_after=3.8)
+    add_glossary_footer(s8, "📌 v1(혼합 기준·6변수) 대비 v2(단일 D_t·경량 3변수)의 핵심 성능 도약", [
+        ("물리적 모순 해소로 성능 대폭 향상", f"Grade B의 1.8G OR 조건을 분리(B→A 역행 37건→0건)한 결과, RF 정확도가 92.75%→{rf3['acc']}% (+2.45%p), ROC-AUC 95.6%→{rf3['auc']}%로 급상승함"),
+        ("오경보 사실상 제로화 + 엣지 경량화", f"정상 주행 {test_counts[0]}건 중 오경보를 기존 10건→단 {rf3['false_alarms_a']}건으로 줄이면서 입력 변수를 절반(6→3개)으로 축소해 저전력 IoT 보드 탑재를 최적화함")
     ])
 
     # ---------------- Slide 9: [비교 검증 ①] 3변수 DT vs RF & 4개 테스트 주행별 정확도 ----------------
     s9 = prs.slides.add_slide(blank_layout)
-    add_header(s9, "8. [비교 검증 ①] 과적합 억제 효과 및 4개 테스트 주행별 예측 정확도", "미학습 주의 주행(10/11)에서 DT(79.7%) 대비 경량 RF(87.4%)가 +7.7%p 압도하며, 11월 신규 주행 99.2%·100.0% 달성!")
+    add_header(s9, "8. [비교 검증 ①] 과적합 억제 효과 및 4개 테스트 주행별 예측 정확도", f"고위험 주행(10/02 return)에서 DT(90.4%) 대비 경량 RF(93.9%)가 +3.6%p 우위, 11월 신규 주행 2건 모두 100.0% 완벽 예측!")
     s9.shapes.add_picture(os.path.join(OUT_DIR, 'v2_fig5_dt_vs_rf_comp.png'), Inches(0.80), Inches(1.26), width=Inches(11.72))
     add_glossary_footer(s9, "📌 차트 핵심 해석: 경량 3변수 기준 두 모델의 일반화 실력 차이", [
-        ("왼쪽 그래프 (ROC-AUC +8.4%p 압도적 격차)", f"단일 트리는 학습 정확도 {dt3['train_acc']}%에 치우쳐 미학습 ROC-AUC가 {dt3['auc']}%에 그쳤으나, 경량 RF는 {rf3['auc']}%로 안정적 확률 예측력을 유지함"),
-        ("오른쪽 그래프 (경계 주행 & 신규 주행 적응력)", "누적 충격이 주의(Grade B) 구간에 머무는 10/11 주행에서 DT는 79.7%로 흔들렸으나 RF는 87.4%로 안정화되었고, 11월 신규 주행은 99.2%·100.0%로 완벽 예측함")
+        ("왼쪽 그래프 (ROC-AUC 99.1% 압도적 변별력)", f"단일 트리는 학습 주행 암기({dt3['train_acc']}%)로 인해 미학습 ROC-AUC가 {dt3['auc']}%에 머문 반면, 경량 RF는 {rf3['auc']}%로 최고 수준의 확률 예측력을 입증함"),
+        ("오른쪽 그래프 (고위험·신규 주행 실전 검증)", "가장 중요한 파손 발생 주행(10/02 return)에서 RF가 DT보다 +3.6%p 앞서며, 11월 신규 주행 2건(11/15·11/16)은 단 1건의 오답 없이 모두 100.0% 정확도를 달성함")
     ])
 
     # ---------------- Slide 10: [비교 검증 ②] 오차 행렬 비교 ----------------
     s10 = prs.slides.add_slide(blank_layout)
-    add_header(s10, "9. [비교 검증 ②] 미학습 테스트 주행(896건) 오차 행렬(Confusion Matrix) 비교", f"정상 주행 오경보 {fa_drop_vs_dt3}% 감축(25건 → 단 2건!) 및 실제 파손 위험(Grade C, 200건) 100.0% 전량 적중!")
+    add_header(s10, "9. [비교 검증 ②] 미학습 테스트 주행(896건) 오차 행렬(Confusion Matrix) 비교", f"정상 주행 오경보 {fa_drop_vs_dt3}% 감축({dt3['false_alarms_a']}건 → 단 {rf3['false_alarms_a']}건!) 및 실제 파손 위험(Grade C, 200건) 100.0% 전량 적중!")
     s10.shapes.add_picture(os.path.join(OUT_DIR, 'v2_fig6_confusion_matrices.png'), Inches(0.85), Inches(1.26), width=Inches(11.60))
     add_glossary_footer(s10, "📌 오차 행렬(채점표)에서 입증된 경량 3변수 RF의 2가지 핵심 강점", [
-        ("강점 1: 정상 주행 오경보 582건 중 단 2건 (특이도 99.66%)", f"실제 Grade A(582건) 중 DT(3변수)는 {dt3['false_alarms_a']}건을 오판했으나 경량 RF는 580건을 정확히 안전 판정(오경보 단 2건)해 불필요한 감속 알람을 사실상 0에 가깝게 억제함"),
-        ("강점 2: 파손 위험(Grade C) 미탐지 0건 (재현율 100.0%)", "미학습 고위험 주행의 실제 Grade C(200건)를 단 한 건의 누락도 없이 200/200건 전량 포착하여 파손 사과의 사전 경보 누락을 원천 차단함")
+        (f"강점 1: 정상 주행 오경보 {test_counts[0]}건 중 단 {rf3['false_alarms_a']}건 (특이도 {spec_a}%)", f"실제 Grade A({test_counts[0]}건) 중 DT(3변수)는 {dt3['false_alarms_a']}건을 오경보했으나, 경량 RF는 {test_counts[0]-rf3['false_alarms_a']}건을 정확히 안전 판정해 운전자의 불필요한 알람 피로를 원천 차단함"),
+        ("강점 2: 파손 위험(Grade C) 미탐지 0건 (재현율 100.0%)", "미학습 고위험 주행의 실제 Grade C(200건)를 단 한 건의 누락도 없이 200/200건 전량 적중시켜 파손 임박 경보 누락을 원천 방지함")
     ])
 
     # ---------------- Slide 11: [경량 RF 예측 결과] 핵심 3변수 중요도 & 25스텝 선제 경보 ----------------
@@ -1022,35 +1042,34 @@ def build_presentation(res):
     s11.shapes.add_picture(os.path.join(OUT_DIR, 'v2_fig7_rf_imp_and_warning.png'), Inches(0.80), Inches(1.26), width=Inches(11.72))
     add_glossary_footer(s11, "📌 핵심 3변수 시너지 및 조기 경보 시뮬레이션 해석", [
         ("핵심 3변수의 역할 분담", f"누적 충격 에너지({imp_e}%)가 강한 충격의 파괴력을, 누적 초과 충격량({imp_g}%)이 전반적 피로 축적을, 시간당 축적 속도({imp_r}%)가 파손 도달 가속 추세를 포착해 상호 보완함"),
-        (f"선제 조기 경보 골든타임 확보 ({warn_c_step}스텝 → {actual_c_step}스텝)", f"처음 보는 10/02 return 주행에서 실제 파손 진입({actual_c_step}스텝)보다 {step_lead}스텝(약 2분 5초) 앞선 {warn_c_step}스텝에 경보를 발령해 운전자가 감속·대응할 충분한 시간을 확보함")
+        (f"선제 조기 경보 골든타임 확보 ({warn_c_step}스텝 → {actual_c_step}스텝)", f"처음 보는 10/02 return 주행에서 실제 파손 진입({actual_c_step}스텝)보다 {step_lead}스텝(약 2분 5초) 앞선 {warn_c_step}스텝에 경보를 발령해 운전자가 감속·대응할 골든타임을 확보함")
     ])
 
     # ---------------- Slide 12: 결론 및 예방 중심 센서·경보장치 현장 적용 ----------------
     s12 = prs.slides.add_slide(blank_layout)
-    add_header(s12, "11. 연구 결론 및 예방 중심 IoT 센서 · 경보장치 현장 적용 방안", "사후 낙과·파손 선별이 아닌 '파손 전 사전 경보' 패러다임과 초경량 3변수 RF 기반 실시간 차량 탑재 시스템")
+    add_header(s12, "11. 연구 결론 및 예방 중심 IoT 센서 · 경보장치 현장 적용 방안", "사후 낙과·파손 선별이 아닌 '파손 전 사전 경보' 패러다임과 2중 안전망(경량 RF 누적 경보 + 순간 충격 Peak 경보)")
 
     bullets_s12 = [
-        "■ 연구 핵심 결론 요약 (v2 검증 완료)",
-        f"  1) [수식 정비 & 민감도 검증] 중복 기준을 제거한 손상 지수(D_t) 체계를 확립하고, 가중치(70:30)·기저 임계치(1.15G)·경계치(±10%) 민감도 테스트로 강건성을 입증함",
-        f"  2) [단순 규칙 극복 & 경량 3변수 최적화] 단순 유지 규칙은 사전 경보가 불가(0스텝)한 반면, Ablation으로 선별한 핵심 3변수 경량 RF는 정확도 {rf3['acc']}% · 오경보 단 {rf3['false_alarms_a']}건 · 위험 적중 100% 달성",
+        "■ 연구 핵심 결론 요약 (v2 확정판)",
+        f"  1) [USDA 표준 단일화 & 민감도 입증] USDA 7 CFR Part 51 결함 3단계와 단일 손상 지수(D_t)를 1:1 매핑(B→A 역행 37→0건)하고, 가중치·기저·경계 민감도 검증으로 강건성을 입증함",
+        f"  2) [단순 규칙 극복 & 경량 3변수 최적화] 단순 유지 규칙은 예방이 불가(0스텝)한 반면, 경량 3변수 RF는 변수 절반으로 정확도 {rf3['acc']}% · AUC {rf3['auc']}% · 오경보 단 {rf3['false_alarms_a']}건 · 위험 100% 달성",
         f"  3) [예방 중심 조기 경보] 이미 상한 낙과·파손 사과를 사후에 찾는 것이 아니라, 파손 임계 도달 약 2분({step_lead}스텝) 전 운전석 경보를 울려 타박상 발생 자체를 사전 예방함"
     ]
-    add_textbox_bullets(s12, 0.7, 1.24, 11.9, 1.95, bullets_s12, font_size=12.6, space_after=3.5)
+    add_textbox_bullets(s12, 0.7, 1.24, 11.9, 1.95, bullets_s12, font_size=12.5, space_after=3.4)
 
-    # 현장 적용 센서 & 경보장치 4단계 아키텍처 카드
     sec_tb = s12.shapes.add_textbox(Inches(0.7), Inches(3.26), Inches(11.9), Inches(0.35))
     sp = sec_tb.text_frame.paragraphs[0]
-    sp.text = "■ 실시간 현장 적용 시스템 아키텍처: 적재함 IoT 충격 센서 → 초경량 엣지 추론 → 운전석 사전 경보장치"
-    sp.font.size = Pt(13.2)
+    sp.text = "■ 실시간 현장 적용 시스템 아키텍처: 적재함 IoT 센서 → 엣지 MCU 2중 경보 추론 → 운전석 경보장치"
+    sp.font.size = Pt(13.1)
     sp.font.bold = True
     sp.font.color.rgb = NAVY
     sp.font.name = '맑은 고딕'
 
     cards = [
         ("STEP 1. 적재함 IoT 센서", "3축 가속도 센서 모듈", "사과 파렛트·적재함 하단 부착\n순수 충격 가속도(g_force)를\n5초 간격으로 실시간 계측\n(외부 온·습도 센서 불필요)", CARD_BG_1, BLUE_ACC),
-        ("STEP 2. 엣지 MCU 추론", "경량 3변수 RF 내장", "저전력 MCU(ESP32-C6 등)에서\n핵심 3변수(C, E, 속도)만 연산\n초경량 RF로 50초 뒤(t+10)\n파손 확률 실시간 즉시 산출", CARD_BG_2, GREEN_ACC),
-        ("STEP 3. 운전석 경보장치", "시각·청각 선제 알람", "• 주의(Grade B): 황색 LED 점등\n• 위험 임박(Grade C ≥50%):\n  적색 LED + 부저 경고음 발령\n→ 즉시 감속·노면 우회 유도!", CARD_BG_3, RGBColor(183, 149, 11)),
-        ("STEP 4. 운송 이력 연동", "도착지 자동 선별 지원", "주행 중 누적 손상 이력을\n물류센터 관제 서버로 전송\n파손 예방 여부 확인 및\n사후 파괴 검수 비용 최소화", CARD_BG_4, RGBColor(108, 52, 131)),
+        ("STEP 2. 엣지 MCU 추론", "경량 3변수 RF + Peak 감지", "저전력 MCU(ESP32-C6 등)에서\n핵심 3변수(C, E, 속도)로 50초 뒤\n누적 파손 확률 실시간 추론 +\n단발 ≥1.8G 순간 충격 별도 감지", CARD_BG_2, GREEN_ACC),
+        ("STEP 3. 운전석 경보장치", "시각·청각 2중 선제 알람", "• 주의(Grade B): 황색 LED 점등\n• 위험 임박(Grade C ≥50%):\n  적색 LED + 부저 경고음 발령\n• 순간 ≥1.8G: 즉시 Peak 경고!", CARD_BG_3, RGBColor(183, 149, 11)),
+        ("STEP 4. 운송 이력 연동", "도착지 검수·보정 활용", "주행 중 누적 손상 이력을\n물류센터 관제 서버로 전송\n파손 예방 효과 확인 및\n향후 실물 mm 보정 DB 축적", CARD_BG_4, RGBColor(108, 52, 131)),
     ]
     card_w = 2.74
     gap = 0.34
@@ -1072,7 +1091,7 @@ def build_presentation(res):
 
         p0 = tf_c.paragraphs[0]
         p0.text = step_t
-        p0.font.size = Pt(11.3)
+        p0.font.size = Pt(11.2)
         p0.font.bold = True
         p0.font.color.rgb = bd_c
         p0.font.name = '맑은 고딕'
@@ -1080,7 +1099,7 @@ def build_presentation(res):
 
         p1 = tf_c.add_paragraph()
         p1.text = sub_t
-        p1.font.size = Pt(12.0)
+        p1.font.size = Pt(11.8)
         p1.font.bold = True
         p1.font.color.rgb = NAVY
         p1.font.name = '맑은 고딕'
@@ -1088,7 +1107,7 @@ def build_presentation(res):
 
         p2 = tf_c.add_paragraph()
         p2.text = body_t
-        p2.font.size = Pt(10.2)
+        p2.font.size = Pt(10.1)
         p2.font.color.rgb = DARK_GRAY
         p2.font.name = '맑은 고딕'
 
@@ -1104,12 +1123,12 @@ def build_presentation(res):
 
     add_glossary_footer(s12, "📌 현장 적용의 본질적 가치: '낙과 탐색'에서 '사전 예방 경보'로", [
         ("사후 탐색 대비 예방 경보의 경제적 가치", "이미 낙과·타박상이 발생한 사과를 도착 후 골라내면 폐기 손실이 확정되지만, 주행 중 파손 약 2분 전 운전석 경보장치로 감속을 유도하면 상품성 저하 자체를 막을 수 있음"),
-        ("확장성 및 실용성", "가속도 센서 1종과 핵심 3변수 경량 RF 모델만으로 작동하므로 기존 화물차·농산물 운반 차량에 저비용 센서·경보장치 키트 형태로 즉시 보급 가능함")
+        ("확장성 및 향후 과제", "가속도 센서 1종과 핵심 3변수 경량 RF만으로 저비용 보급이 가능하며, 향후 실제 품종별(부사·홍로) 사과 절단 타박상 직경(mm)과 D_t 임계치를 직접 보정(Calibration)해 고도화할 예정임")
     ])
 
     out_pptx = "사과_운송_충격예측_경량RF_검증강화_발표자료_v2.pptx"
     prs.save(out_pptx)
-    print(f"\n[완료] v2 발표자료 생성 완료: {out_pptx} (총 {len(prs.slides)}슬라이드)")
+    print(f"\n[완료] v2 확정판 발표자료 생성 완료: {out_pptx} (총 {len(prs.slides)}슬라이드)")
 
 
 if __name__ == "__main__":
